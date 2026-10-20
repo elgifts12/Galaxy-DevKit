@@ -11,6 +11,7 @@ import {
     Networks,
     TransactionBuilder
 } from '@stellar/stellar-sdk';
+import { createHash } from 'crypto';
 
 // Import local wallet implementation
 // Assuming relative path from tools/cli/src/commands/wallet/multisig.ts
@@ -121,14 +122,53 @@ multisigCommand.command('create')
         }
     });
 
+/**
+ * Derives a stable, collision-resistant proposal ID from the transaction XDR.
+ * Using the transaction hash means the same XDR cannot be proposed twice, and
+ * the ID is fully deterministic — no need for a CSPRNG side-channel.
+ *
+ * Throws if the XDR is unparseable, which doubles as the validation step.
+ */
+export function proposalIdFromXdr(xdr: string, networkPassphrase: string): string {
+    const tx = TransactionBuilder.fromXDR(xdr, networkPassphrase);
+    // Transaction.hash() returns a Buffer; encode as hex for readability.
+    return createHash('sha256')
+        .update((tx as any).hash())
+        .digest('hex');
+}
+
 multisigCommand.command('propose')
-    .description('Propose a transaction (creates a proposal ID)')
+    .description('Propose a transaction (creates a proposal ID derived from the transaction hash)')
     .argument('<xdr>', 'Transaction XDR')
     .option('--description <text>', 'Description of proposal')
+    .option('--network <network>', 'Network (testnet/mainnet)', 'testnet')
     .action(async (xdr: string, options: any) => {
         const spinner = ora('Creating proposal...').start();
         try {
-            const id = Math.random().toString(36).substring(7);
+            const networkPassphrase = options.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+
+            // Validate XDR and derive deterministic ID in one step.
+            // TransactionBuilder.fromXDR throws a descriptive error on invalid input.
+            let id: string;
+            try {
+                id = proposalIdFromXdr(xdr, networkPassphrase);
+            } catch (parseError) {
+                spinner.fail('Invalid XDR: unable to parse transaction');
+                if (parseError instanceof Error) console.error(chalk.red(parseError.message));
+                return;
+            }
+
+            const proposalsPath = await getProposalsPath();
+            let proposals: Record<string, any> = {};
+            if (await fs.pathExists(proposalsPath)) {
+                proposals = await fs.readJson(proposalsPath);
+            }
+
+            if (proposals[id]) {
+                spinner.fail(chalk.yellow(`Proposal already exists for this transaction (ID: ${id})`));
+                return;
+            }
+
             const proposal = {
                 id,
                 transactionXdr: xdr,
@@ -137,11 +177,6 @@ multisigCommand.command('propose')
                 signatures: [] as any[]
             };
 
-            const proposalsPath = await getProposalsPath();
-            let proposals: any = {};
-            if (await fs.pathExists(proposalsPath)) {
-                proposals = await fs.readJson(proposalsPath);
-            }
             proposals[id] = proposal;
             await fs.writeJson(proposalsPath, proposals, { spaces: 2 });
 

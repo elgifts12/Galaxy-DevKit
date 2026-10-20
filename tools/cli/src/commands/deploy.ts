@@ -12,6 +12,7 @@ import ora from 'ora';
 import inquirer from 'inquirer';
 import fs from 'fs-extra';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import { execa } from 'execa';
 
 const deployCommand = new Command('deploy');
@@ -169,7 +170,7 @@ async function deployContract(contractName: string, options: any): Promise<void>
     // For now, simulate deployment
     await new Promise(resolve => setTimeout(resolve, 2000));
     
-    const contractAddress = `CONTRACT_${Math.random().toString(36).substr(2, 9)}`;
+    const contractAddress = `CONTRACT_${randomUUID().replace(/-/g, '').substring(0, 9).toUpperCase()}`;
     
     deploySpinner.succeed(`Contract deployed: ${contractAddress}`);
 
@@ -266,7 +267,7 @@ async function deployApplication(options: any): Promise<void> {
       // For now, simulate deployment
       await new Promise(resolve => setTimeout(resolve, 3000));
       
-      const deploymentUrl = `https://${Math.random().toString(36).substr(2, 9)}.vercel.app`;
+      const deploymentUrl = `https://${randomUUID().replace(/-/g, '').substring(0, 9)}.vercel.app`;
       
       deploySpinner.succeed(`Application deployed: ${deploymentUrl}`);
     } else {

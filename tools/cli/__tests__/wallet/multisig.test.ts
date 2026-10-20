@@ -6,8 +6,9 @@ import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals
 import fs from 'fs-extra';
 import path from 'path';
 import os from 'os';
-import { Keypair, TransactionBuilder, Networks, Operation, Asset } from '@stellar/stellar-sdk';
+import { Keypair, TransactionBuilder, Networks, Operation, Asset, Account } from '@stellar/stellar-sdk';
 import { WalletStorage } from '../../src/utils/wallet-storage';
+import { proposalIdFromXdr } from '../../src/commands/wallet/multisig.js';
 
 // Mock dependencies
 jest.mock('ora', () => {
@@ -440,5 +441,130 @@ describe('Multisig Wallet Tests', () => {
 
             expect(loaded?.multisig?.thresholds.medium).toBe(1);
         });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Helper: build a minimal but valid Stellar transaction XDR on testnet.
+// The source account sequence number is varied to produce distinct transactions.
+// ---------------------------------------------------------------------------
+function buildTestXdr(sourceKeypair: ReturnType<typeof Keypair.random>, sequence = '0'): string {
+    const account = new Account(sourceKeypair.publicKey(), sequence);
+    const tx = new TransactionBuilder(account, {
+        fee: '100',
+        networkPassphrase: Networks.TESTNET,
+    })
+        .addOperation(
+            Operation.payment({
+                destination: Keypair.random().publicKey(),
+                asset: Asset.native(),
+                amount: '1',
+            })
+        )
+        .setTimeout(30)
+        .build();
+    return tx.toXDR();
+}
+
+describe('proposalIdFromXdr', () => {
+    const passphrase = Networks.TESTNET;
+    const source = Keypair.random();
+
+    it('returns a 64-char hex string (SHA-256 of tx hash)', () => {
+        const xdr = buildTestXdr(source, '1');
+        const id = proposalIdFromXdr(xdr, passphrase);
+        expect(id).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it('same XDR produces the same ID (deterministic)', () => {
+        const xdr = buildTestXdr(source, '2');
+        expect(proposalIdFromXdr(xdr, passphrase)).toBe(proposalIdFromXdr(xdr, passphrase));
+    });
+
+    it('two different XDRs produce distinct IDs', () => {
+        // Different sequence numbers → different transactions → different hashes
+        const xdr1 = buildTestXdr(source, '10');
+        const xdr2 = buildTestXdr(source, '11');
+        expect(proposalIdFromXdr(xdr1, passphrase)).not.toBe(proposalIdFromXdr(xdr2, passphrase));
+    });
+
+    it('rejects invalid XDR with a descriptive error', () => {
+        expect(() => proposalIdFromXdr('not-valid-xdr', passphrase)).toThrow();
+    });
+
+    it('rejects empty string as invalid XDR', () => {
+        expect(() => proposalIdFromXdr('', passphrase)).toThrow();
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Propose command — proposal store integration
+// Tests exercise the core ID-generation + collision logic without going through
+// the full Commander action (which requires interactive inquirer prompts).
+// ---------------------------------------------------------------------------
+describe('propose command — proposal store behaviour', () => {
+    const passphrase = Networks.TESTNET;
+    const source = Keypair.random();
+    let storeDir: string;
+    let storePath: string;
+
+    beforeEach(async () => {
+        storeDir = path.join(os.tmpdir(), `.galaxy-test-propose-${Date.now()}`);
+        await fs.ensureDir(storeDir);
+        storePath = path.join(storeDir, 'multisig-proposals.json');
+    });
+
+    afterEach(async () => {
+        await fs.remove(storeDir);
+    });
+
+    async function saveProposal(xdr: string): Promise<string | null> {
+        let id: string;
+        try {
+            id = proposalIdFromXdr(xdr, passphrase);
+        } catch {
+            return null; // invalid XDR
+        }
+
+        let proposals: Record<string, any> = {};
+        if (await fs.pathExists(storePath)) {
+            proposals = await fs.readJson(storePath);
+        }
+
+        if (proposals[id]) {
+            throw new Error(`Proposal already exists for this transaction (ID: ${id})`);
+        }
+
+        proposals[id] = { id, transactionXdr: xdr, signatures: [] };
+        await fs.writeJson(storePath, proposals, { spaces: 2 });
+        return id;
+    }
+
+    it('proposing the same XDR twice throws a collision error', async () => {
+        const xdr = buildTestXdr(source, '100');
+        await saveProposal(xdr); // first call succeeds
+        await expect(saveProposal(xdr)).rejects.toThrow('Proposal already exists');
+    });
+
+    it('two different XDRs produce distinct proposal IDs and are both stored', async () => {
+        const xdr1 = buildTestXdr(source, '200');
+        const xdr2 = buildTestXdr(source, '201');
+
+        const id1 = await saveProposal(xdr1);
+        const id2 = await saveProposal(xdr2);
+
+        expect(id1).not.toBe(id2);
+
+        const stored = await fs.readJson(storePath);
+        expect(Object.keys(stored)).toHaveLength(2);
+        expect(stored[id1!]).toBeDefined();
+        expect(stored[id2!]).toBeDefined();
+    });
+
+    it('invalid XDR is rejected and nothing is written to the store', async () => {
+        const result = await saveProposal('this-is-not-valid-xdr');
+        expect(result).toBeNull();
+        // store file should not exist since we never wrote to it
+        expect(await fs.pathExists(storePath)).toBe(false);
     });
 });
