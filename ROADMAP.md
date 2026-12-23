@@ -140,7 +140,7 @@ gantt
 - [ ] **#57** Implement governance voting contract
 - [ ] **#58** Add time-lock contract
 - [ ] **#59** Create token vesting contract
-- [ ] **#60** Implement flash loan contract
+- [x] **#60** Implement flash loan contract (LP-share model, per-depositor persistent storage, events ✅)
 
 ---
 
